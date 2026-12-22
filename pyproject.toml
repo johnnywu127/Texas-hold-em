@@ -1,7 +1,7 @@
 [project]
 name = "texas-poker-bot"
-version = "0.1.0"
-description = "Add your description here"
+version = "1.1.0"
+description = "Telegram Texas Hold em probability calculator"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

@@ -1,5 +1,4 @@
-def main():
-    print("Hello from texas-poker-bot!")
+from bot import main
 
 
 if __name__ == "__main__":

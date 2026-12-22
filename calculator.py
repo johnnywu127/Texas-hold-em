@@ -1,99 +1,78 @@
-import re
+"""Pure Monte Carlo calculation, independent of the Telegram interface."""
 import random
-from treys import Card, Evaluator, Deck
+
+from treys import Card, Deck, Evaluator
+
+from rules import MAX_OPPONENTS, MIN_OPPONENTS, VALID_BOARD_COUNTS, normalize_cards, valid_opponents
+
 
 def parse_cards_string(card_str):
-    """
-    將使用者輸入的字串轉換為 treys 認識的 Card 物件陣列。
-    例如：'AhKd' 或 '10s jc'
-    """
-    # 允許使用者輸入 10 取代 T
-    card_str = card_str.replace('10', 'T').upper()
-    matches = re.findall(r'([2-9TJQKA])([SHDC])', card_str)
-    result = []
-    for rank, suit in matches:
-        # treys 要求的格式為大寫的數字/字母 (Rank) 加上小寫的花色 (Suit)
-        treys_string = rank + suit.lower()
-        result.append(Card.new(treys_string))
-    return result
+    return [Card.new(card) for card in normalize_cards(card_str)]
 
-def calculate_equity(hero_str, board_str, num_opponents, simulations=10000):
-    evaluator = Evaluator()
+
+def calculate_equity(hero_str, board_str, num_opponents, simulations=10000, *, rng=None):
+    """Estimate outright wins, ties, losses, split-pot equity, and final hands.
+
+    Opponents are dealt uniformly random hands from the remaining deck.
+    Optional rng supports reproducible tests. Results are percentages.
+    """
     try:
         hero_cards = parse_cards_string(hero_str)
         board_cards = parse_cards_string(board_str)
-        
-        if len(hero_cards) != 2:
-            return False, "底牌必須剛好 2 張，例如 'AhKd' (A紅心 K方塊)，請檢查花色如 s(黑桃), h(紅心), d(方塊), c(梅花)。"
-            
-        if len(board_cards) not in [0, 3, 4, 5]:
-            return False, "公牌數量錯誤！必須是 0 張、3 張(翻牌)、4 張(轉牌) 或 5 張(河牌)。"
-            
-        if num_opponents < 1 or num_opponents > 8:
-            return False, "對手人數必須在 1 到 8 人之間。"
-            
-        # 建立完整的牌局並扣除已知牌
-        full_deck = Deck().GetFullDeck()
-        known_cards = hero_cards + board_cards
-        
-        for c in known_cards:
-            if c in full_deck:
-                full_deck.remove(c)
-            else:
-                return False, "輸入了重複的或無法辨識的牌，請檢查您的輸入！"
-                
-        wins = 0
-        ties = 0
-        losses = 0
-        hand_class_counts = {i: 0 for i in range(10)}
-        
-        cards_to_deal_board = 5 - len(board_cards)
-        cards_for_opponents = 2 * num_opponents
-        total_to_draw = cards_to_deal_board + cards_for_opponents
-        
-        # 進行蒙地卡羅模擬
-        for _ in range(simulations):
-            # 一次抽出所有需要的牌，速度最快
-            drawn = random.sample(full_deck, total_to_draw)
-            
-            sim_board = list(board_cards)
-            if cards_to_deal_board > 0:
-                sim_board.extend(drawn[:cards_to_deal_board])
-                
-            opp_cards_pool = drawn[cards_to_deal_board:]
-            
-            hero_score = evaluator.evaluate(sim_board, hero_cards)
-            hand_class_counts[evaluator.get_rank_class(hero_score)] += 1
-            best_opp_score = 9999
-            
-            # 使用 treys: 分數越「小」，牌型越「大」
-            for i in range(num_opponents):
-                opp = [opp_cards_pool[i*2], opp_cards_pool[i*2+1]]
-                score = evaluator.evaluate(sim_board, opp)
-                if score < best_opp_score:
-                    best_opp_score = score
-            
-            if hero_score < best_opp_score:
-                wins += 1
-            elif hero_score == best_opp_score:
-                ties += 1
-            else:
-                losses += 1
-                
-        win_rate = (wins / simulations) * 100
-        tie_rate = (ties / simulations) * 100
-        loss_rate = (losses / simulations) * 100
-        
-        hand_probs = {}
-        for rank_class, count in hand_class_counts.items():
-            hand_probs[rank_class] = (count / simulations) * 100
-            
-        return True, {
-            "win": win_rate,
-            "tie": tie_rate,
-            "loss": loss_rate,
-            "simulations": simulations,
-            "hand_probs": hand_probs
-        }
-    except Exception as e:
-        return False, f"計算時發生系統錯誤：{str(e)}"
+    except ValueError as exc:
+        return False, str(exc)
+
+    if len(hero_cards) != 2:
+        return False, "底牌必須剛好 2 張，例如 AhKd。"
+    if len(board_cards) not in VALID_BOARD_COUNTS:
+        return False, "公牌必須是 0、3、4 或 5 張。"
+    if not valid_opponents(num_opponents):
+        return False, f"對手人數必須在 {MIN_OPPONENTS} 到 {MAX_OPPONENTS} 人之間。"
+    if type(simulations) is not int or simulations <= 0:
+        return False, "模擬次數必須是正整數。"
+
+    known = set(hero_cards + board_cards)
+    if len(known) != len(hero_cards) + len(board_cards):
+        return False, "輸入了重複的牌，請檢查您的輸入！"
+
+    evaluator = Evaluator()
+    # Copy/filter instead of mutating Treys' cached full deck.
+    full_deck = [card for card in Deck().GetFullDeck() if card not in known]
+    draw_board = 5 - len(board_cards)
+    total_draw = draw_board + 2 * num_opponents
+    sample = (rng if rng is not None else random).sample
+
+    wins = ties = losses = 0
+    pot_share = 0.0
+    hand_counts = dict.fromkeys(range(10), 0)
+
+    for _ in range(simulations):
+        drawn = sample(full_deck, total_draw)
+        sim_board = board_cards + drawn[:draw_board]
+        pool = drawn[draw_board:]
+        hero_score = evaluator.evaluate(sim_board, hero_cards)
+        hand_counts[evaluator.get_rank_class(hero_score)] += 1
+        scores = [
+            evaluator.evaluate(sim_board, pool[i * 2 : i * 2 + 2])
+            for i in range(num_opponents)
+        ]
+        best = min(scores)  # Lower scores are stronger.
+
+        if hero_score < best:
+            wins += 1
+            pot_share += 1
+        elif hero_score == best:
+            ties += 1
+            pot_share += 1 / (1 + scores.count(hero_score))
+        else:
+            losses += 1
+
+    scale = 100 / simulations
+    return True, {
+        "win": wins * scale,
+        "tie": ties * scale,
+        "loss": losses * scale,
+        "equity": pot_share * scale,
+        "simulations": simulations,
+        "hand_probs": {rank: count * scale for rank, count in hand_counts.items()},
+    }

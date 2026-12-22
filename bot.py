@@ -1,295 +1,287 @@
+"""Telegram adapter for the Texas Hold'em calculator."""
+import logging
 import os
+from threading import BoundedSemaphore, RLock
+
 import telebot
 from dotenv import load_dotenv
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+
 from calculator import calculate_equity
+from rules import MAX_OPPONENTS, MIN_OPPONENTS, RANKS, SUITS, normalize_cards, parse_manual_input
+from session import Calculation, InvalidAction, Session, SessionStore, session_key
 
-load_dotenv()
-TOKEN = os.getenv("BOT_TOKEN")
-if not TOKEN:
-    print("找不到 BOT_TOKEN，請檢查 .env 檔案！")
-    exit(1)
+log = logging.getLogger(__name__)
 
-ALLOWED_USERS_STR = os.getenv("ALLOWED_USERS", "")
-ALLOWED_USERS = [int(u.strip()) for u in ALLOWED_USERS_STR.split(',') if u.strip()]
-
-def is_authorized(chat_id):
-    if not ALLOWED_USERS:
-        return True
-    return chat_id in ALLOWED_USERS
-
-bot = telebot.TeleBot(TOKEN)
-
-# ----------------- 常數設定 -----------------
 HAND_RANK_NAME = {
-    0: ("🌟", "皇家同花順 (Royal Flush)"),
-    1: ("🏆", "同花順 (Straight Flush)"),
-    2: ("👑", "金剛/四條 (Four of a Kind)"),
-    3: ("🛥️", "葫蘆 (Full House)"),
-    4: ("💧", "同花 (Flush)"),
-    5: ("✨", "順子 (Straight)"),
-    6: ("🥉", "三條 (Three of a Kind)"),
-    7: ("🥈", "兩對 (Two Pair)"),
-    8: ("🥇", "一對 (One Pair)"),
-    9: ("💨", "高牌 (High Card)")
+    0: "皇家同花順", 1: "同花順", 2: "四條", 3: "葫蘆",
+    4: "同花", 5: "順子", 6: "三條", 7: "兩對", 8: "一對", 9: "高牌",
 }
+SUIT_ICONS = {"s": "♠", "h": "♥", "d": "♦", "c": "♣"}
+SIMULATIONS = 10_000
 
-# 狀態管理
-# user_states[chat_id] = {
-#    'stage': 'hero_rank',  # 分為: hero_rank, hero_suit, board_rank, board_suit, opponents, done
-#    'hero_cards': [],      # 例：['Ah', 'Kd']
-#    'board_cards': [],     # 例：['2s', '3d', '4h']
-#    'current_rank': None   # 暫存點選的卡牌數字
-# }
-user_states = {}
 
-def init_user_state(chat_id):
-    user_states[chat_id] = {
-        'stage': 'hero_rank',
-        'hero_cards': [],
-        'board_cards': [],
-        'current_rank': None
-    }
+def parse_allowed_users(value: str) -> set[int]:
+    if not value.strip():
+        return set()
+    ids = set()
+    for piece in value.split(","):
+        piece = piece.strip()
+        if not piece.isascii() or not piece.isdecimal() or int(piece) <= 0:
+            raise ValueError("ALLOWED_USERS 必須是逗號分隔的正整數 Telegram 使用者 ID。")
+        ids.add(int(piece))
+    return ids
 
-# ----------------- 鍵盤產生器 -----------------
 
-def get_rank_markup():
+def format_cards_ui(cards):
+    return " ".join(card[0] + SUIT_ICONS[card[1]] for card in normalize_cards(cards))
+
+
+def state_text(session):
+    return (f"🃏 底牌：{format_cards_ui(''.join(session.hero)) or '尚未選擇'}\n"
+            f"🎴 公牌：{format_cards_ui(''.join(session.board)) or '無'}")
+
+
+def result_text(request, result):
+    lines = [
+        f"🃏 底牌：{format_cards_ui(request.hero)}",
+        f"🎴 公牌：{format_cards_ui(request.board) or '無'}",
+        f"👥 對手：{request.opponents} 人", "",
+        f"獨贏：{result['win']:.2f}%",
+        f"平手：{result['tie']:.2f}%",
+        f"落敗：{result['loss']:.2f}%",
+        f"底池權益（含平分）：{result['equity']:.2f}%", "",
+        f"基於 {result['simulations']:,} 次模擬；對手手牌為均勻隨機。",
+        "成牌分布（完成五張公牌後）：",
+    ]
+    for rank, prob in sorted(result["hand_probs"].items()):
+        if prob > 0:
+            lines.append(f"{HAND_RANK_NAME[rank]}：{prob:.2f}%")
+    return "\n".join(lines)
+
+
+def render(session: Session, result=None, error=None):
+    """Return the current screen and only actions legal for its stage."""
     markup = InlineKeyboardMarkup(row_width=4)
-    ranks = ['A', 'K', 'Q', 'J', 'T', '9', '8', '7', '6', '5', '4', '3', '2']
-    buttons = [InlineKeyboardButton(r, callback_data=f"rank_{r}") for r in ranks]
-    markup.add(*buttons)
-    return markup
 
-def get_suit_markup(state=None):
-    markup = InlineKeyboardMarkup(row_width=4)
-    suits = [('♠', 's', ' 黑桃'), ('♥', 'h', ' 紅心'), ('♦', 'd', ' 方塊'), ('♣', 'c', ' 梅花')]
-    
-    taken_suits = []
-    if state and state.get('current_rank'):
-        all_cards = state.get('hero_cards', []) + state.get('board_cards', [])
-        current_rank = state['current_rank']
-        taken_suits = [card[-1] for card in all_cards if card.startswith(current_rank)]
-        
-    buttons = []
-    for icon, val, suffix in suits:
-        if val in taken_suits:
-            buttons.append(InlineKeyboardButton("❌ 已選", callback_data="ignore_card"))
+    def button(label, action):
+        return InlineKeyboardButton(label, callback_data=session.callback(action))
+
+    text = state_text(session)
+    if session.stage.endswith("_rank"):
+        if session.stage == "hero_rank":
+            prompt = f"請選擇第 {len(session.hero) + 1} 張底牌點數。"
         else:
-            buttons.append(InlineKeyboardButton(icon + suffix, callback_data=f"suit_{val}"))
-    markup.add(*buttons)
-    return markup
-
-def get_opponents_markup():
-    markup = InlineKeyboardMarkup(row_width=3)
-    buttons = [InlineKeyboardButton(f"{i} 人", callback_data=f"opp_{i}") for i in range(1, 10)]
-    markup.add(*buttons)
-    return markup
-
-def get_next_step_markup():
-    markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(InlineKeyboardButton("➕ 新增/繼續設定公牌", callback_data="next_board"))
-    markup.add(InlineKeyboardButton("👥 設定對手人數並計算", callback_data="next_opp"))
-    return markup
-
-def get_result_markup(state):
-    markup = InlineKeyboardMarkup(row_width=1)
-    if len(state['board_cards']) < 5:
-        markup.add(InlineKeyboardButton("➕ 繼續發下一張公牌", callback_data="next_board"))
-    markup.add(InlineKeyboardButton("👥 修改對手人數重新計算", callback_data="next_opp"))
-    markup.add(InlineKeyboardButton("🔄 洗牌！開新局 (重新選底牌)", callback_data="start_interactive"))
-    return markup
-
-def format_cards_ui(card_str):
-    if not card_str: return ""
-    return card_str.lower().replace('s', '♠').replace('h', '♥').replace('d', '♦').replace('c', '♣').upper()
-
-def get_state_text(state):
-    text = ""
-    if state['hero_cards']:
-        text += f"🃏 **目前底牌**: `{format_cards_ui(''.join(state['hero_cards']))}`\n"
-    if state['board_cards']:
-        text += f"🎴 **目前公牌**: `{format_cards_ui(''.join(state['board_cards']))}`\n"
-    return text
-
-# ----------------- 訊息處理 -----------------
-
-@bot.message_handler(commands=['start', 'help'])
-def send_welcome(message):
-    if not is_authorized(message.chat.id):
-        bot.reply_to(message, "⚠️ 由於系統資源限制，此機器人未開放給公眾使用。")
-        return
-        
-    welcome_text = (
-        "🎲 **德州撲克勝率計算器 (專業版)** 🎲\n\n"
-        "嗨！準備好大殺四方了嗎？我們新增了**完全免打字的互動選單**！\n"
-        "點擊下方按鈕，或是輸入 `/calc` 即可開始選牌。\n\n"
-        "📝 *(當然，您還是可以手動輸入像 `AhKd 3` 來計算)*"
-    )
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("🔘 點此開始互動選牌", callback_data="start_interactive"))
-    bot.reply_to(message, welcome_text, parse_mode="Markdown", reply_markup=markup)
-
-@bot.message_handler(commands=['calc'])
-def start_calc_command(message):
-    chat_id = message.chat.id
-    if not is_authorized(chat_id):
-        return
-    init_user_state(chat_id)
-    bot.send_message(chat_id, "請選擇**第一張底牌**的數字：", reply_markup=get_rank_markup(), parse_mode="Markdown")
-
-# 保留原有的文字輸入計算
-@bot.message_handler(func=lambda message: True)
-def evaluate_message(message):
-    if not is_authorized(message.chat.id):
-        return
-        
-    text = message.text.strip().split()
-    if len(text) == 2:
-        hero_str, board_str = text[0], ""
-        try: num_opponents = int(text[1])
-        except ValueError: return bot.reply_to(message, "❌ 格式錯誤 (例: `AhKd 3`)")
-    elif len(text) == 3:
-        hero_str, board_str = text[0], text[1]
-        try: num_opponents = int(text[2])
-        except ValueError: return bot.reply_to(message, "❌ 格式錯誤 (例: `AhKd 2s3s4h 3`)")
+            prompt = f"請選擇第 {len(session.board) + 1} 張公牌點數。"
+        if session.stage == "board_rank" and len(session.board) < 3:
+            prompt += " 翻牌需選完三張。"
+        markup.add(*(button(rank, f"rank:{rank}") for rank in RANKS))
+    elif session.stage.endswith("_suit"):
+        prompt = f"請選擇 {session.current_rank} 的花色。"
+        used = set(session.hero + session.board)
+        markup.add(*(button(SUIT_ICONS[suit] if session.current_rank + suit not in used
+                            else f"❌ {SUIT_ICONS[suit]}",
+                            f"suit:{suit}" if session.current_rank + suit not in used
+                            else "duplicate") for suit in SUITS))
+        markup.row(button("⬅ 返回點數", "back"))
+    elif session.stage in ("choose_next", "result"):
+        prompt = "請選擇下一步。"
+        if len(session.board) < 5:
+            label = "➕ 設定三張翻牌" if not session.board else "➕ 新增下一張公牌"
+            markup.row(button(label, "board"))
+        markup.row(button("👥 設定對手並計算", "opponents"))
+    elif session.stage == "opponents":
+        prompt = f"請選擇對手人數（{MIN_OPPONENTS}～{MAX_OPPONENTS}）。"
+        markup.add(*(button(f"{n} 人", f"opp:{n}")
+                     for n in range(MIN_OPPONENTS, MAX_OPPONENTS + 1)), row_width=4)
+        markup.row(button("⬅ 返回", "back"))
+    elif session.stage == "calculating":
+        return text + "\n\n⏳ 正在進行模擬…", None
     else:
-        return bot.reply_to(message, "❌ 輸入格式不對哦，請參考 `/help` 的說明！\n最簡單的寫法就像這樣：`AhKd 3`")
-        
-    bot.send_chat_action(message.chat.id, 'typing')
-    do_calculation(message.chat.id, hero_str, board_str, num_opponents)
+        raise ValueError("Unknown session stage")
+
+    markup.row(button("🔄 開新局", "new"))
+    if result is not None:
+        text = result
+    if error:
+        text += f"\n\n⚠️ {error}"
+    return text + "\n\n" + prompt, markup
 
 
-# ----------------- 互動按鈕回呼處理 -----------------
+def create_bot(token: str, allowed_users=None):
+    """Construct and register handlers without starting polling."""
+    bot = telebot.TeleBot(token)
+    allowed_users = set(allowed_users or ())
+    store = SessionStore()
+    lock = RLock()
+    slots = BoundedSemaphore(2)
+    active_users = set()
 
-@bot.callback_query_handler(func=lambda call: True)
-def handle_query(call):
-    chat_id = call.message.chat.id
-    if not is_authorized(chat_id):
-        bot.answer_callback_query(call.id, "⚠️ 權限不足。", show_alert=True)
-        return
-        
-    data = call.data
+    def authorized(user_id):
+        return user_id is not None and (not allowed_users or user_id in allowed_users)
 
-    if data == "ignore_card":
-        bot.answer_callback_query(call.id, "⚠️ 這張牌已經在牌桌上了，不能重複選喔！", show_alert=True)
-        return
+    def run_calculation(request, user_id):
+        with lock:
+            if user_id in active_users or not slots.acquire(blocking=False):
+                return False, "目前有計算進行中，請稍後重試。"
+            active_users.add(user_id)
+        try:
+            return calculate_equity(request.hero, request.board, request.opponents,
+                                    simulations=SIMULATIONS)
+        except Exception as exc:
+            log.error("Calculation failed: %s", type(exc).__name__)
+            return False, "計算時發生系統錯誤，請稍後重試。"
+        finally:
+            with lock:
+                active_users.remove(user_id)
+                slots.release()
 
-    if data == "start_interactive":
-        init_user_state(chat_id)
-        bot.edit_message_text("請選擇**第一張底牌**的數字：", chat_id, call.message.message_id, reply_markup=get_rank_markup(), parse_mode="Markdown")
-        return
+    def send_new(chat_id, user_id):
+        key = session_key(chat_id, user_id)
+        with lock:
+            session = store.start(key)
+            try:
+                text, markup = render(session)
+                sent = bot.send_message(chat_id, text, reply_markup=markup)
+                session.message_id = sent.message_id
+            except Exception:
+                store.sessions.pop(key, None)
+                raise
 
-    # 確保有狀態
-    if chat_id not in user_states:
-        init_user_state(chat_id)
-        
-    state = user_states[chat_id]
+    def edit(session, chat_id, result=None, error=None):
+        text, markup = render(session, result, error)
+        bot.edit_message_text(text, chat_id, session.message_id, reply_markup=markup)
 
-    if data.startswith("rank_"):
-        rank = data.split("_")[1]
-        state['current_rank'] = rank
-        
-        # 轉換進入選擇花色階段
-        if state['stage'] == 'hero_rank':
-            state['stage'] = 'hero_suit'
-        elif state['stage'] == 'board_rank':
-            state['stage'] = 'board_suit'
-            
-        text = get_state_text(state) + f"\n您選擇了數字 **{rank}**，請選擇花色："
-        bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_suit_markup(state), parse_mode="Markdown")
+    @bot.message_handler(commands=["start", "help"])
+    def welcome(message):
+        user_id = getattr(message.from_user, "id", None)
+        if not authorized(user_id):
+            bot.reply_to(message, "⚠️ 此機器人未開放給您使用。")
+            return
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("開始互動選牌", callback_data=f"start:{user_id}"))
+        bot.reply_to(message,
+                     "德州撲克機率計算器 V1.1\n"
+                     "輸入 /calc 或點擊按鈕開始。\n"
+                     "手動格式：AhKd 3 或 AhKd 2s3s4h 3\n"
+                     "對手人數：1～8 人（不含自己）。",
+                     reply_markup=markup)
 
-    elif data.startswith("suit_"):
-        suit = data.split("_")[1]
-        card = state['current_rank'] + suit
-        state['current_rank'] = None
-        
-        if state['stage'] == 'hero_suit':
-            state['hero_cards'].append(card)
-            if len(state['hero_cards']) == 1:
-                state['stage'] = 'hero_rank'
-                text = get_state_text(state) + "\n請選擇**第二張底牌**的數字："
-                bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_rank_markup(), parse_mode="Markdown")
-            elif len(state['hero_cards']) == 2:
-                state['stage'] = 'choose_next'
-                text = get_state_text(state) + "\n底牌選擇完畢 🎉\n接下來您要繼續設定公牌，還是直接計算勝率？"
-                bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_next_step_markup(), parse_mode="Markdown")
-                
-        elif state['stage'] == 'board_suit':
-            state['board_cards'].append(card)
-            # 最多5張公牌
-            if len(state['board_cards']) >= 5:
-                state['stage'] = 'opponents'
-                text = get_state_text(state) + "\n公牌已達 5 張上限！請選擇**對手人數**："
-                bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_opponents_markup(), parse_mode="Markdown")
-            else:
-                state['stage'] = 'choose_next'
-                text = get_state_text(state) + f"\n已加入第 {len(state['board_cards'])} 張公牌。\n接著要做什麼？"
-                bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_next_step_markup(), parse_mode="Markdown")
+    @bot.message_handler(commands=["calc"])
+    def start(message):
+        user_id = getattr(message.from_user, "id", None)
+        if authorized(user_id):
+            send_new(message.chat.id, user_id)
+        else:
+            bot.reply_to(message, "⚠️ 此機器人未開放給您使用。")
 
-    elif data == "next_board":
-        state['stage'] = 'board_rank'
-        card_num = len(state['board_cards']) + 1
-        text = get_state_text(state) + f"\n請選擇**第 {card_num} 張公牌**的數字："
-        bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_rank_markup(), parse_mode="Markdown")
-        
-    elif data == "next_opp":
-        state['stage'] = 'opponents'
-        text = get_state_text(state) + "\n請選擇**對手人數**："
-        bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=get_opponents_markup(), parse_mode="Markdown")
+    @bot.message_handler(content_types=["text"], func=lambda message: True)
+    def manual(message):
+        user_id = getattr(message.from_user, "id", None)
+        if not authorized(user_id):
+            return
+        try:
+            request = Calculation(*parse_manual_input(message.text))
+        except ValueError as exc:
+            bot.reply_to(message, f"⚠️ {exc}")
+            return
+        bot.send_chat_action(message.chat.id, "typing")
+        success, result = run_calculation(request, user_id)
+        bot.reply_to(message, result_text(request, result) if success else f"⚠️ {result}")
 
-    elif data.startswith("opp_"):
-        opps = int(data.split("_")[1])
-        hero_str = "".join(state['hero_cards'])
-        board_str = "".join(state['board_cards'])
-        
-        text = get_state_text(state) + f"👥 **對手人數**: `{opps}`\n🔄 *正在為您計算中，請稍候...*"
-        bot.edit_message_text(text, chat_id, call.message.message_id, parse_mode="Markdown")
-        
-        bot.send_chat_action(chat_id, 'typing')
-        do_calculation(chat_id, hero_str, board_str, opps, is_interactive=True)
+    @bot.callback_query_handler(func=lambda call: True)
+    def callback(call):
+        user_id = getattr(call.from_user, "id", None)
 
-# ----------------- 共用運算函式 -----------------
+        def answer(text=None):
+            bot.answer_callback_query(call.id, text=text)
 
-def do_calculation(chat_id, hero_str, board_str, num_opponents, is_interactive=False):
-    success, result = calculate_equity(hero_str, board_str, num_opponents, simulations=10000)
-    
-    if not success:
-        bot.send_message(chat_id, f"⚠️ {result}")
-        return
-        
-    reply_msg = f"🃏 **玩家手牌**: `{format_cards_ui(hero_str)}`\n"
-    if board_str:
-        reply_msg += f"🎴 **公牌配置**: `{format_cards_ui(board_str)}`\n"
-        
-    reply_msg += f"👥 **對手人數**: `{num_opponents}` 人\n"
-    reply_msg += "-------------------------\n"
-    
-    win_p = result['win']
-    if win_p > 70: icon = "🟢" 
-    elif win_p > 40: icon = "🟡"
-    else: icon = "🔴"
-        
-    reply_msg += f"{icon} **勝率 (Win)**:  `{result['win']:.2f}%`\n"
-    reply_msg += f"🤝 **平手 (Tie)**:  `{result['tie']:.2f}%`\n"
-    reply_msg += f"💀 **落敗 (Loss)**: `{result['loss']:.2f}%`\n"
-    reply_msg += f"*(基於 {result['simulations']} 次蒙地卡羅模擬)*\n"
-    
-    hand_probs = result.get('hand_probs', {})
-    if hand_probs:
-        reply_msg += "\n-------------------------\n"
-        reply_msg += "🎯 **成牌機率預測**：\n"
-        for rank in sorted(hand_probs.keys()):
-            prob = hand_probs[rank]
-            if prob >= 0.1:
-                emoji, name = HAND_RANK_NAME[rank]
-                reply_msg += f"{emoji} {name}: `{prob:.1f}%`\n"
-    
-    if is_interactive and chat_id in user_states:
-        markup = get_result_markup(user_states[chat_id])
-        bot.send_message(chat_id, reply_msg, parse_mode="Markdown", reply_markup=markup)
-    else:
-        bot.send_message(chat_id, reply_msg, parse_mode="Markdown")
+        if not authorized(user_id):
+            answer("權限不足。")
+            return
+        if not call.message or not call.data:
+            answer("選單已失效，請輸入 /calc。")
+            return
+        chat_id = call.message.chat.id
+        key = session_key(chat_id, user_id)
+        if call.data == f"start:{user_id}":
+            answer()
+            send_new(chat_id, user_id)
+            return
+        if call.data.startswith("start:"):
+            answer("請輸入 /calc 開啟自己的選單。")
+            return
 
-if __name__ == '__main__':
-    print("Telegram bot started with Inline Keyboards (v2)! (Press Ctrl+C to stop)")
-    bot.polling(none_stop=True)
+        parts = call.data.split(":", 3)
+        if len(parts) != 4 or parts[0] != "p":
+            answer("舊版選單已失效，請輸入 /calc。")
+            return
+        _, token, revision, action = parts
+        with lock:
+            session = store.get(key)
+            if session is None or not session.accepts(token, revision, call.message.message_id):
+                answer("選單已失效或不屬於你，請輸入 /calc。")
+                return
+            if action == "duplicate":
+                answer("這張牌已經選過了。")
+                return
+            if action == "new":
+                answer()
+                send_new(chat_id, user_id)
+                return
+            try:
+                request = session.apply(action)
+            except InvalidAction as exc:
+                answer(str(exc))
+                return
+            answer()
+            try:
+                edit(session, chat_id)
+            except Exception as exc:
+                # Avoid proceeding from a menu the user cannot see.
+                store.sessions.pop(key, None)
+                log.warning("Menu update failed: %s", type(exc).__name__)
+                bot.send_message(chat_id, "更新選單失敗，請輸入 /calc 重新開始。")
+                return
+            revision_in_progress = session.revision
+        if request is None:
+            return
+
+        success, result = run_calculation(request, user_id)
+        with lock:
+            # A new /calc may have replaced this session while calculating.
+            if store.get(key) is not session or session.revision != revision_in_progress:
+                return
+            session.finish(success)
+            try:
+                edit(session, chat_id,
+                     result=result_text(request, result) if success else None,
+                     error=None if success else result)
+            except Exception as exc:
+                store.sessions.pop(key, None)
+                log.warning("Result update failed: %s", type(exc).__name__)
+                bot.send_message(chat_id,
+                                 result_text(request, result) if success else f"⚠️ {result}")
+
+    return bot
+
+
+def main():
+    load_dotenv()
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("找不到 BOT_TOKEN，請檢查 .env 檔案！")
+    try:
+        allowed = parse_allowed_users(os.getenv("ALLOWED_USERS", ""))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    logging.basicConfig(level=logging.INFO)
+    if not allowed:
+        log.warning("ALLOWED_USERS 未設定，所有 Telegram 使用者皆可使用。")
+    bot = create_bot(token, allowed)
+    log.info("Telegram Texas Hold'em V1.1 started")
+    bot.infinity_polling()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,7 @@
 import os
+from copy import copy
+from threading import Lock
+from ev_menu import EVMenu
 import telebot
 from dotenv import load_dotenv
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -42,6 +45,7 @@ HAND_RANK_NAME = {
 #    'current_rank': None   # 暫存點選的卡牌數字
 # }
 user_states = {}
+menu_locks = [Lock() for _ in range(64)]
 
 def init_user_state(chat_id):
     user_states[chat_id] = {
@@ -91,14 +95,6 @@ def get_next_step_markup():
     markup.add(InlineKeyboardButton("👥 設定對手人數並計算", callback_data="next_opp"))
     return markup
 
-def get_result_markup(state):
-    markup = InlineKeyboardMarkup(row_width=1)
-    if len(state['board_cards']) < 5:
-        markup.add(InlineKeyboardButton("➕ 繼續發下一張公牌", callback_data="next_board"))
-    markup.add(InlineKeyboardButton("👥 修改對手人數重新計算", callback_data="next_opp"))
-    markup.add(InlineKeyboardButton("🔄 洗牌！開新局 (重新選底牌)", callback_data="start_interactive"))
-    return markup
-
 def format_cards_ui(card_str):
     if not card_str: return ""
     return card_str.lower().replace('s', '♠').replace('h', '♥').replace('d', '♦').replace('c', '♣').upper()
@@ -137,8 +133,9 @@ def start_calc_command(message):
     chat_id = message.chat.id
     if not is_authorized(chat_id):
         return
-    init_user_state(chat_id)
-    bot.send_message(chat_id, "請選擇**第一張底牌**的數字：", reply_markup=get_rank_markup(), parse_mode="Markdown")
+    with menu_locks[chat_id % len(menu_locks)]:
+        init_user_state(chat_id)
+        bot.send_message(chat_id, "請選擇**第一張底牌**的數字：", reply_markup=get_rank_markup(), parse_mode="Markdown")
 
 def parse_request(text):
     parts = text.split()
@@ -183,12 +180,48 @@ def handle_query(call):
         bot.answer_callback_query(call.id, "⚠️ 權限不足。", show_alert=True)
         return
         
+    # Serialize edits per chat so quick taps cannot overwrite a newer screen.
+    with menu_locks[chat_id % len(menu_locks)]:
+        handle_action(call, chat_id)
+
+
+def handle_action(call, chat_id):
     data = call.data
+    if data.startswith('ev:'):
+        state = user_states.get(chat_id, {})
+        panel = state.get('ev')
+        _, token, page, action = (data.split(':', 3) + [''] * 3)[:4]
+        if not panel or panel.token != token or panel.page != page:
+            bot.answer_callback_query(call.id, '這個選單已失效，請使用最新牌局。')
+            return
+        if panel.owner is not None and panel.owner != call.from_user.id:
+            bot.answer_callback_query(call.id, '請由本局玩家操作。')
+            return
+        if page == 'hand' and action in ('next_board', 'next_opp', 'start_interactive'):
+            data = action
+        else:
+            updated = copy(panel)
+            try:
+                updated.change(action)
+            except ValueError as error:
+                bot.answer_callback_query(call.id, str(error))
+                return
+            text, keys = updated.render(len(state['board_cards']) < 5)
+            bot.answer_callback_query(call.id)
+            bot.edit_message_text(text, chat_id, call.message.message_id,
+                                  parse_mode='Markdown', reply_markup=keys)
+            state['ev'] = updated
+            return
+
+    elif data != "start_interactive" and user_states.get(chat_id, {}).get("ev"):
+        bot.answer_callback_query(call.id, "請使用最新的結果選單。")
+        return
 
     if data == "ignore_card":
         bot.answer_callback_query(call.id, "⚠️ 這張牌已經在牌桌上了，不能重複選喔！", show_alert=True)
         return
 
+    bot.answer_callback_query(call.id)
     if data == "start_interactive":
         init_user_state(chat_id)
         bot.edit_message_text("請選擇**第一張底牌**的數字：", chat_id, call.message.message_id, reply_markup=get_rank_markup(), parse_mode="Markdown")
@@ -199,6 +232,8 @@ def handle_query(call):
         init_user_state(chat_id)
         
     state = user_states[chat_id]
+    if data in ("next_board", "next_opp"):
+        state.pop("ev", None)
 
     if data.startswith("rank_"):
         rank = data.split("_")[1]
@@ -261,11 +296,11 @@ def handle_query(call):
         bot.edit_message_text(text, chat_id, call.message.message_id, parse_mode="Markdown")
         
         bot.send_chat_action(chat_id, 'typing')
-        do_calculation(chat_id, hero_str, board_str, opps, is_interactive=True)
+        do_calculation(chat_id, hero_str, board_str, opps, is_interactive=True, owner=call.from_user.id)
 
 # ----------------- 共用運算函式 -----------------
 
-def do_calculation(chat_id, hero_str, board_str, num_opponents, is_interactive=False, amounts=None, opponent_range=""):
+def do_calculation(chat_id, hero_str, board_str, num_opponents, is_interactive=False, amounts=None, opponent_range="", owner=None):
     success, result = calculate_equity(hero_str, board_str, num_opponents, simulations=10000, opponent_range=opponent_range)
     
     if not success:
@@ -328,12 +363,14 @@ def do_calculation(chat_id, hero_str, board_str, num_opponents, is_interactive=F
                 emoji, name = HAND_RANK_NAME[rank]
                 reply_msg += f"{emoji} {name}: `{prob:.1f}%`\n"
     
-    if not amounts:
+    if not amounts and not is_interactive:
         example = ' '.join(filter(None, [hero_str, board_str, str(num_opponents), '150 50',
                                           'r='+opponent_range if opponent_range else '']))
         reply_msg += f'\n如需 EV，複製後修改底池與跟注額：\n`{example}`\n'
     if is_interactive and chat_id in user_states:
-        markup = get_result_markup(user_states[chat_id])
+        state = user_states[chat_id]
+        state['ev'] = EVMenu(result['equity'], reply_msg, owner)
+        markup = state['ev'].result_keys(len(state['board_cards']) < 5)
         bot.send_message(chat_id, reply_msg, parse_mode="Markdown", reply_markup=markup)
     else:
         bot.send_message(chat_id, reply_msg, parse_mode="Markdown")
